@@ -170,8 +170,8 @@ float4 PS(VO i) : SV_Target { return tDepthMap.Sample(SSLinear, i.uv); }
 "#;
 
 /// GUI sprites (pass 1): sprite position (its world matrix to screen pixels, then the screen
-/// transform), vertex color, texture coordinate in texels. The GUI's "_ID" textures (BC3) hold
-/// luminance in alpha, Cr in red, Cb in blue (BT.601), opacity in green.
+/// transform), vertex color, texture coordinate in texels. The GUI's "_ID" textures are YCbCr ones,
+/// made plain colors at load (`ycbcr.rs`).
 const GUI: &str = r#"
 Texture2D tGUIBaseMap;
 cbuffer CBWalGUIScreen { float4 gScreen; };
@@ -187,10 +187,7 @@ VO VS(VI i) {
     o.color = v.Color; o.uv = v.TexCoord / float2(w, h); return o;
 }
 float4 PS(VO i) : SV_Target {
-    float4 t = tGUIBaseMap.Sample(SSLinear, i.uv);
-    float y = t.a, cr = t.r - 0.5, cb = t.b - 0.5;
-    float3 c = float3(y + 1.402 * cr, y - 0.344 * cb - 0.714 * cr, y + 1.772 * cb);
-    return float4(saturate(c), t.g) * i.color;
+    return tGUIBaseMap.Sample(SSLinear, i.uv) * i.color;
 }
 "#;
 
@@ -297,8 +294,8 @@ float3 place(V v) { float4 p = float4(v.Position.xyz, 1); return float3(dot(gWor
     }
     // vertex colors at half scale (0x7f: 1)
     let color = if has("Color") { "float4(v.Color.rgb * 2, v.Color.a)" } else { "float4(1, 1, 1, 1)" };
-    // research (`WAL_TYPEX_MTSHADER_DBG`): 1 magenta models, 2 also without the camera
-    let dbg: u32 = std::env::var("WAL_TYPEX_MTSHADER_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    // research (`WAL_MTSHADER_DBG`): 1 magenta models, 2 also without the camera
+    let dbg: u32 = std::env::var("WAL_MTSHADER_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let pos = if (4..=8).contains(&dbg) {
         "mul(float4(place(v), 1), gViewProj)"
     } else if dbg >= 3 {
@@ -322,7 +319,7 @@ float3 place(V v) { float4 p = float4(v.Position.xyz, 1); return float3(dot(gWor
     let ps = match mode {
         Mode::Color => {
             src += "Texture2D<float4> tLightMaskMap;\n";
-            // research (`WAL_TYPEX_MTSHADER_DBG=5`): the light mask in red over the models
+            // research (`WAL_MTSHADER_DBG=5`): the light mask in red over the models
             let mask = if (5..=8).contains(&dbg) { "c.rgb = c.rgb * 0.3 + float3(tLightMaskMap.Load(int3(i.pos.xy, 0)).r, 0, 0);" } else { "" };
             format!("float4 c = {ps}; clip(c.a - 0.25); c.rgb *= 1 - {SHADOW} * tLightMaskMap.Load(int3(i.pos.xy, 0)).r; {mask} return c;")
         }
@@ -349,7 +346,7 @@ float shadowed(float3 w) {
     return 0;
 }
 "#;
-            // research (`WAL_TYPEX_MTSHADER_DBG=6`): a constant 0.5
+            // research (`WAL_MTSHADER_DBG=6`): a constant 0.5
             if dbg == 6 { "return float4(0.5, 0.5, 0.5, 0.5);".to_string() }
             // 7: the shadow map's depth under the point (0.1 outside the cascades), 8: the point's
             else if dbg == 7 || dbg == 8 { format!("float a = 0.1; float sw, sh; tShadowMapCombine.GetDimensions(sw, sh); [unroll] for (int k = 2; k >= 0; k--) {{ float4 s = mul(float4(i.world, 1), gShadowCascade[k]); s.xyz /= s.w; if (s.x > 0 && s.x < 1 && s.y > k / 3.0 && s.y < (k + 1) / 3.0) a = {}; }} return float4(a, a, a, a);", if dbg == 7 { "tShadowMapCombine.Load(int3(s.xy * float2(sw, sh), 0)).r" } else { "s.z" }) } else { "float a = shadowed(i.world); return float4(a, a, a, a);".to_string() }

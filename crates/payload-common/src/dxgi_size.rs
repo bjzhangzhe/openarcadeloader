@@ -41,9 +41,212 @@ static FIXED: AtomicBool = AtomicBool::new(false);
 static FIXED_SIZE: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
-    if (desktop_override().is_some() || crate::screenshot::borderless() || frame_period().is_some() || trace()) && !HOOKED.swap(true, Ordering::AcqRel) {
+    // a split screen instance on native Windows: its swap chains windowed (its window hidden
+    // off the screen: native DXGI fails their full screen state, Mario Party Challenge World's
+    // satellite stopped at "resresetDevice() fullscreen SetFullscreenState"; Wine accepts it)
+    let split = native_split();
+    if (desktop_override().is_some() || max_modes().is_some() || crate::screenshot::borderless() || frame_period().is_some() || trace() || split) && !HOOKED.swap(true, Ordering::AcqRel) {
         std::thread::spawn(hook_factory);
     }
+}
+
+/// A split screen instance on native Windows: the outputs' gamma calls answered (their
+/// `IDXGIOutput` vtable, through the first adapter's first output). Native DXGI refuses them to
+/// a windowed swap chain's output (DXGI_ERROR_INVALID_CALL: Mario Party Challenge World's
+/// satellite stopped at "applyGammaCurve() GetGammaControlCapabilities", ERR09), Wine answers
+/// them; a gamma ramp would not reach the pictures the launcher shows either.
+fn hook_gamma(factory: P) {
+    let vt = |o: P, i: usize| unsafe { *(*(o as *const *const usize)).add(i) };
+    let mut adapter: P = std::ptr::null_mut();
+    let enum_adapters: unsafe extern "system" fn(P, u32, *mut P) -> HRESULT = unsafe { std::mem::transmute(vt(factory, 7)) };
+    if unsafe { enum_adapters(factory, 0, &mut adapter) } < 0 || adapter.is_null() {
+        log!("dxgi size: no adapter for the gamma calls");
+        return;
+    }
+    let mut output: P = std::ptr::null_mut();
+    let enum_outputs: unsafe extern "system" fn(P, u32, *mut P) -> HRESULT = unsafe { std::mem::transmute(vt(adapter, 7)) };
+    if unsafe { enum_outputs(adapter, 0, &mut output) } >= 0 && !output.is_null() {
+        // IDXGIOutput: GetGammaControlCapabilities 13, SetGammaControl 14, GetGammaControl 15
+        hook_slot(output, 13, gamma_capabilities as *const () as usize, &UNUSED_GAMMA);
+        hook_slot(output, 14, set_gamma as *const () as usize, &UNUSED_GAMMA);
+        hook_slot(output, 15, get_gamma as *const () as usize, &UNUSED_GAMMA);
+        log!("dxgi size: the outputs' gamma calls answered (split screen)");
+        let release: unsafe extern "system" fn(P) -> u32 = unsafe { std::mem::transmute(vt(output, 2)) };
+        unsafe { release(output) };
+    }
+    let release: unsafe extern "system" fn(P) -> u32 = unsafe { std::mem::transmute(vt(adapter, 2)) };
+    unsafe { release(adapter) };
+}
+
+/// `WAL_DXGI_MAX_MODES`: the most display modes an output lists to the game.
+fn max_modes() -> Option<usize> {
+    static MAX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("WAL_DXGI_MAX_MODES").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
+}
+
+static MODE_LIST: AtomicUsize = AtomicUsize::new(0);
+
+/// `IDXGIOutput::GetDisplayModeList` (one vtable for every output, through the first adapter's
+/// first output) answering at most [`max_modes`] modes. Mario Party Challenge World copies its
+/// output's modes into a table of 256 with no bound (0x62f5b8 in the satellite, 0x580b58 in the
+/// center): a Windows 11 PC's monitor listing more (one per refresh rate) wrote past the table,
+/// over its count, the satellite crashed at start (access violation at 0x62f5e3).
+fn hook_mode_list(factory: P, max: usize) {
+    let vt = |o: P, i: usize| unsafe { *(*(o as *const *const usize)).add(i) };
+    let mut adapter: P = std::ptr::null_mut();
+    let enum_adapters: unsafe extern "system" fn(P, u32, *mut P) -> HRESULT = unsafe { std::mem::transmute(vt(factory, 7)) };
+    if unsafe { enum_adapters(factory, 0, &mut adapter) } < 0 || adapter.is_null() {
+        log!("dxgi size: no adapter for the display modes");
+        return;
+    }
+    let mut output: P = std::ptr::null_mut();
+    let enum_outputs: unsafe extern "system" fn(P, u32, *mut P) -> HRESULT = unsafe { std::mem::transmute(vt(adapter, 7)) };
+    if unsafe { enum_outputs(adapter, 0, &mut output) } >= 0 && !output.is_null() {
+        hook_slot(output, 8, mode_list as *const () as usize, &MODE_LIST);
+        log!("dxgi size: display modes listed {max} at most");
+        let release: unsafe extern "system" fn(P) -> u32 = unsafe { std::mem::transmute(vt(output, 2)) };
+        unsafe { release(output) };
+    } else {
+        log!("dxgi size: no output for the display modes");
+    }
+    let release: unsafe extern "system" fn(P) -> u32 = unsafe { std::mem::transmute(vt(adapter, 2)) };
+    unsafe { release(adapter) };
+}
+
+/// `DXGI_MODE_DESC`: width, height, refresh rate (numerator, denominator), format, scanline
+/// ordering, scaling.
+type ModeDesc = [u32; 7];
+
+/// At most `max` modes: over it, one per size (its refresh rate nearest 60 Hz), then the
+/// largest sizes (DXGI lists them from the smallest).
+fn capped_modes(modes: &[ModeDesc], max: usize) -> Vec<ModeDesc> {
+    if modes.len() <= max {
+        return modes.to_vec();
+    }
+    let distance = |m: &ModeDesc| if m[3] == 0 { f64::MAX } else { (m[2] as f64 / m[3] as f64 - 60.0).abs() };
+    let mut kept: Vec<ModeDesc> = Vec::new();
+    for m in modes {
+        match kept.iter_mut().find(|k| k[0] == m[0] && k[1] == m[1]) {
+            Some(k) if distance(m) < distance(k) => *k = *m,
+            Some(_) => {}
+            None => kept.push(*m),
+        }
+    }
+    let skip = kept.len().saturating_sub(max);
+    kept.split_off(skip)
+}
+
+unsafe extern "system" fn mode_list(output: P, format: u32, flags: u32, count: *mut u32, desc: *mut ModeDesc) -> HRESULT {
+    let orig: unsafe extern "system" fn(P, u32, u32, *mut u32, *mut ModeDesc) -> HRESULT = unsafe { std::mem::transmute(MODE_LIST.load(Ordering::Relaxed)) };
+    let Some(max) = max_modes() else { return unsafe { orig(output, format, flags, count, desc) } };
+    if count.is_null() {
+        return unsafe { orig(output, format, flags, count, desc) };
+    }
+    // the whole list, then the part the game is given
+    let mut n = 0u32;
+    let hr = unsafe { orig(output, format, flags, &mut n, std::ptr::null_mut()) };
+    if hr < 0 {
+        return hr;
+    }
+    let mut all = vec![[0u32; 7]; n as usize];
+    let hr = if n == 0 { hr } else { unsafe { orig(output, format, flags, &mut n, all.as_mut_ptr()) } };
+    if hr < 0 {
+        return hr;
+    }
+    all.truncate(n as usize);
+    let modes = capped_modes(&all, max);
+    if modes.len() < all.len() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log!("dxgi size: {} display modes (format {format}) -> {} given to the game", all.len(), modes.len());
+        }
+    }
+    if desc.is_null() {
+        unsafe { *count = modes.len() as u32 };
+        return 0;
+    }
+    let room = unsafe { *count } as usize;
+    let given = room.min(modes.len());
+    unsafe {
+        std::ptr::copy_nonoverlapping(modes.as_ptr(), desc, given);
+        *count = given as u32;
+    }
+    // DXGI_ERROR_MORE_DATA
+    if given < modes.len() { 0x887a0003u32 as i32 } else { 0 }
+}
+
+#[cfg(test)]
+mod mode_cap_tests {
+    use super::capped_modes;
+
+    fn mode(w: u32, h: u32, hz: u32) -> [u32; 7] {
+        [w, h, hz * 1000, 1000, 28, 0, 0]
+    }
+
+    #[test]
+    fn short_lists_kept() {
+        let modes = vec![mode(640, 480, 60), mode(640, 480, 144)];
+        assert_eq!(capped_modes(&modes, 256), modes);
+    }
+
+    #[test]
+    fn one_per_size_nearest_60_then_largest() {
+        let mut modes = Vec::new();
+        for (w, h) in [(640, 480), (1280, 720), (1920, 1080)] {
+            for hz in [50, 59, 120, 240] {
+                modes.push(mode(w, h, hz));
+            }
+        }
+        assert_eq!(capped_modes(&modes, 3), vec![mode(640, 480, 59), mode(1280, 720, 59), mode(1920, 1080, 59)]);
+        assert_eq!(capped_modes(&modes, 2), vec![mode(1280, 720, 59), mode(1920, 1080, 59)]);
+    }
+}
+
+static UNUSED_GAMMA: AtomicUsize = AtomicUsize::new(0);
+
+/// `DXGI_GAMMA_CONTROL_CAPABILITIES`: no scale and offset, 0..1, 1025 points evenly spread.
+unsafe extern "system" fn gamma_capabilities(_output: P, caps: *mut u32) -> HRESULT {
+    if caps.is_null() {
+        return windows_sys::Win32::Foundation::E_INVALIDARG;
+    }
+    unsafe {
+        *caps = 0;
+        *(caps.add(1) as *mut f32) = 1.0;
+        *(caps.add(2) as *mut f32) = 0.0;
+        *caps.add(3) = 1025;
+        for i in 0..1025 {
+            *(caps.add(4 + i) as *mut f32) = i as f32 / 1024.0;
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn set_gamma(_output: P, _gamma: *const u8) -> HRESULT {
+    0
+}
+
+/// `DXGI_GAMMA_CONTROL`: scale 1, offset 0, an identity curve (1025 RGB points).
+unsafe extern "system" fn get_gamma(_output: P, gamma: *mut f32) -> HRESULT {
+    if gamma.is_null() {
+        return windows_sys::Win32::Foundation::E_INVALIDARG;
+    }
+    unsafe {
+        for c in 0..3 {
+            *gamma.add(c) = 1.0;
+            *gamma.add(3 + c) = 0.0;
+        }
+        for i in 0..1025 {
+            for c in 0..3 {
+                *gamma.add(6 + i * 3 + c) = i as f32 / 1024.0;
+            }
+        }
+    }
+    0
+}
+
+/// A split screen instance on native Windows.
+fn native_split() -> bool {
+    crate::split_capture::active() && !crate::registry::under_wine()
 }
 
 /// The swap chains' back buffers kept at their creation size (see the module's doc).
@@ -134,6 +337,12 @@ fn hook_factory() {
     // CreateSwapChainForHwnd (the same vtable in DXVK's factory)
     hook_slot(factory, 10, create_swap_chain as *const () as usize, &CREATE_SWAP_CHAIN);
     hook_slot(factory, 15, create_swap_chain_hwnd as *const () as usize, &CREATE_SWAP_CHAIN_HWND);
+    if native_split() {
+        hook_gamma(factory);
+    }
+    if let Some(max) = max_modes() {
+        hook_mode_list(factory, max);
+    }
     let release: unsafe extern "system" fn(P) -> u32 = unsafe { std::mem::transmute(*(*(factory as *const *const usize)).add(2)) };
     unsafe { release(factory) };
     match desktop_override() {
@@ -263,7 +472,10 @@ fn hook_swap_chain(swap: P) {
     hook_slot(swap, 10, set_fullscreen_state as *const () as usize, &SET_FULLSCREEN_STATE);
     hook_slot(swap, 11, get_fullscreen_state as *const () as usize, &GET_FULLSCREEN_STATE);
     hook_slot(swap, 13, resize_buffers as *const () as usize, &RESIZE_BUFFERS);
-    if crate::screenshot::borderless() {
+    // (a split screen instance on native Windows too: its windows are the payload's, hidden off
+    // the screen; Mario Party Challenge World's satellite resized its second screen's, a child
+    // window: "ERR09 : Unsupported function")
+    if crate::screenshot::borderless() || native_split() {
         hook_slot(swap, 14, resize_target as *const () as usize, &RESIZE_TARGET);
     }
     // native Windows' borderless window placed at the first present ([`PENDING_COVER`])
@@ -385,7 +597,7 @@ unsafe extern "system" fn resize_target(_swap: P, mode: *const u32) -> HRESULT {
     if !LOGGED.swap(true, Ordering::Relaxed) {
         // DXGI_MODE_DESC: Width, Height first
         let (w, h) = if mode.is_null() { (0, 0) } else { unsafe { (*mode, *mode.add(1)) } };
-        log!("dxgi size: window resize to {w}x{h} ignored (borderless)");
+        log!("dxgi size: window resize to {w}x{h} ignored");
     }
     0
 }
