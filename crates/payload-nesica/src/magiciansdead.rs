@@ -134,11 +134,16 @@ pub(crate) fn init() {
             slot.store(o, Ordering::Relaxed);
         }
     }
-    match unsafe { iat::hook_ordinal(exe, "xinput1_3.dll", 2, xinput_get_state as *const () as usize) } {
-        Some(_) => {}
-        None => log!("magiciansdead: XInputGetState not imported: no grip controller"),
+    for dll in ["xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"] {
+        unsafe {
+            let _ = iat::hook_ordinal(exe, dll, 2, xinput_get_state as *const () as usize);
+            let _ = iat::hook_module(exe, dll, "XInputGetState", xinput_get_state as *const () as usize);
+            let _ = iat::hook_ordinal(exe, dll, 3, xinput_set_state as *const () as usize);
+            let _ = iat::hook_ordinal(exe, dll, 4, xinput_get_capabilities as *const () as usize);
+            let _ = iat::hook_module(exe, dll, "XInputGetCapabilities", xinput_get_capabilities as *const () as usize);
+        }
     }
-    unsafe { iat::hook_ordinal(exe, "xinput1_3.dll", 3, xinput_set_state as *const () as usize) };
+
     // the real keyboard and mouse: only the launcher's input
     input_filter::init(exe, |_| false);
     free_play(exe);
@@ -393,7 +398,7 @@ unsafe extern "system" fn xinput_get_state(index: u32, state: *mut XState) -> u3
         };
         (lx, ly) = (axis(LEFT, RIGHT), axis(UP, DOWN));
     }
-    static PACKET: AtomicU32 = AtomicU32::new(0);
+    static PACKET: AtomicU32 = AtomicU32::new(1);
     static LAST: AtomicU32 = AtomicU32::new(0);
     if LAST.swap(u32::from(buttons), Ordering::Relaxed) != u32::from(buttons) {
         log!("magiciansdead: grip buttons {buttons:#06x}");
@@ -409,4 +414,11 @@ unsafe extern "system" fn xinput_get_state(index: u32, state: *mut XState) -> u3
 
 unsafe extern "system" fn xinput_set_state(index: u32, _vibration: P) -> u32 {
     if index != 0 { ERROR_DEVICE_NOT_CONNECTED } else { 0 }
+}
+unsafe extern "system" fn xinput_get_capabilities(index: u32, _flags: u32, caps: *mut [u8; 20]) -> u32 {
+    if index != 0 { return 1167; }
+    if !caps.is_null() {
+        unsafe { caps.write([1, 1, 0, 0, 0xFF, 0xF3, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF]); }
+    }
+    0
 }
