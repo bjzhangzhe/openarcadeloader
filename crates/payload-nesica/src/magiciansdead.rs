@@ -40,7 +40,13 @@ use crate::leap::Gesture;
 type P = *mut c_void;
 
 /// The names this DLL is loaded under.
-const MODULES: [&str; 2] = ["MAGIDEIO.dll", "Leap.dll"];
+const MODULES: [&str; 5] = [
+    "MAGIDEIO.dll",
+    "Leap.dll",
+    "xinput1_3.dll",
+    "xinput1_4.dll",
+    "xinput9_1_0.dll",
+];
 
 pub(crate) fn detected(module: HMODULE) -> bool {
     let mut buf = [0u16; 260];
@@ -129,16 +135,22 @@ pub(crate) fn init() {
         ("LoadLibraryExW", load_library_ex_w as *const () as usize, &LOAD_LIBRARY_EX_W),
         ("LoadLibraryExA", load_library_ex_a as *const () as usize, &LOAD_LIBRARY_EX_A),
         ("LoadLibraryA", load_library_a as *const () as usize, &LOAD_LIBRARY_A),
+        ("GetProcAddress", get_proc_address as *const () as usize, &GET_PROC_ADDRESS),
     ] {
         if let Some(o) = unsafe { iat::hook_module(exe, "kernel32.dll", name, hook) } {
             slot.store(o, Ordering::Relaxed);
         }
     }
-    match unsafe { iat::hook_ordinal(exe, "xinput1_3.dll", 2, xinput_get_state as *const () as usize) } {
-        Some(_) => {}
-        None => log!("magiciansdead: XInputGetState not imported: no grip controller"),
+    for dll in ["xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"] {
+        unsafe {
+            let _ = iat::hook_ordinal(exe, dll, 2, xinput_get_state as *const () as usize);
+            let _ = iat::hook_module(exe, dll, "XInputGetState", xinput_get_state as *const () as usize);
+            let _ = iat::hook_ordinal(exe, dll, 3, xinput_set_state as *const () as usize);
+            let _ = iat::hook_ordinal(exe, dll, 4, xinput_get_capabilities as *const () as usize);
+            let _ = iat::hook_module(exe, dll, "XInputGetCapabilities", xinput_get_capabilities as *const () as usize);
+        }
     }
-    unsafe { iat::hook_ordinal(exe, "xinput1_3.dll", 3, xinput_set_state as *const () as usize) };
+
     // the real keyboard and mouse: only the launcher's input
     input_filter::init(exe, |_| false);
     free_play(exe);
@@ -198,6 +210,7 @@ static LOAD_LIBRARY_W: AtomicUsize = AtomicUsize::new(0);
 static LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
 static LOAD_LIBRARY_EX_A: AtomicUsize = AtomicUsize::new(0);
 static LOAD_LIBRARY_A: AtomicUsize = AtomicUsize::new(0);
+static GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 
 /// This module when the file `path` names is one of [`MODULES`] (a new reference, as a load
 /// would take).
@@ -257,6 +270,34 @@ unsafe extern "system" fn load_library_ex_a(name: *const u8, file: P, flags: u32
     }
     let orig: unsafe extern "system" fn(*const u8, P, u32) -> HMODULE = unsafe { std::mem::transmute(LOAD_LIBRARY_EX_A.load(Ordering::Relaxed)) };
     unsafe { orig(name, file, flags) }
+}
+
+unsafe extern "system" fn get_proc_address(module: HMODULE, proc: *const u8) -> P {
+    if !proc.is_null() {
+        let val = proc as usize;
+        let is_self = this_module("MAGIDEIO.dll").is_some_and(|m| m == module);
+        if (val >> 16) == 0 {
+            if is_self {
+                match val {
+                    2 => return xinput_get_state as P,
+                    3 => return xinput_set_state as P,
+                    4 => return xinput_get_capabilities as P,
+                    _ => {}
+                }
+            }
+        } else {
+            let name = ansi(proc);
+            match name.as_str() {
+                "XInputGetState" => return xinput_get_state as P,
+                "XInputSetState" => return xinput_set_state as P,
+                "XInputGetCapabilities" => return xinput_get_capabilities as P,
+                _ => {}
+            }
+        }
+    }
+    let orig: unsafe extern "system" fn(HMODULE, *const u8) -> P =
+        unsafe { std::mem::transmute(GET_PROC_ADDRESS.load(Ordering::Relaxed)) };
+    unsafe { orig(module, proc) }
 }
 
 // ---- MAGIDEIO.dll ----
@@ -409,4 +450,19 @@ unsafe extern "system" fn xinput_get_state(index: u32, state: *mut XState) -> u3
 
 unsafe extern "system" fn xinput_set_state(index: u32, _vibration: P) -> u32 {
     if index != 0 { ERROR_DEVICE_NOT_CONNECTED } else { 0 }
+}
+
+unsafe extern "system" fn xinput_get_capabilities(index: u32, _flags: u32, caps: *mut [u8; 20]) -> u32 {
+    if index != 0 {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+    if !caps.is_null() {
+        unsafe {
+            caps.write([
+                1, 1, 0, 0, 0xFF, 0xF3, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x7F,
+                0xFF, 0xFF, 0xFF, 0xFF,
+            ]);
+        }
+    }
+    0
 }
