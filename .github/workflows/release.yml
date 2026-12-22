@@ -115,6 +115,7 @@ jobs:
           unzip -q linuxloader-release/linuxloader-win32.zip -d "$win/linuxloader"
           echo "$LINUXLOADER_VERSION" > "$win/linuxloader/VERSION"
           echo "$version" > "$win/VERSION"
+          cp crates/payload-nesica/src/magiciansdead.rs "$win/"
           (cd staging-windows && zip -qr ../open-arcade-loader-win64.zip openarcadeloader)
           sha256sum open-arcade-loader-win64.zip > open-arcade-loader-win64.zip.sha256
 
