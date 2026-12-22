@@ -195,6 +195,7 @@ fn nesica(exe: usize) {
         }
     }
     crate::magiciansdead_server::start();
+    wal_payload_common::patches::apply_list("825fbe:B801000000");
 }
 
 // ---- one module for MAGIDEIO.dll and Leap.dll ----
